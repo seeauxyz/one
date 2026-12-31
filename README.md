@@ -1,19 +1,19 @@
-# Egyptian TTS CPU Benchmark — See AI
+# See AI — صوت مصري (one)
 
-قياس سرعة نموذج مصري مستنسِخ (105,487,042 معامل، مبني على Kyutai Pocket TTS،
-الأوزان من `lookbe/pocket-tts-6l` مجلد `egyptian/` وتُنزَّل وقت التشغيل،
-ليست موجودة في هذا المستودع).
+موقع HTML/CSS/JS عربي لتجربة موديل مصري مستنسِخ (105,487,042 معامل،
+مبني على Kyutai Pocket TTS، الأوزان من `lookbe/pocket-tts-6l` مجلد
+`egyptian/` وتُنزَّل وقت التشغيل، ليست في هذا المستودع).
 
-## التشغيل
-- على GitHub: تبويب **Actions** ← **Egyptian TTS CPU Benchmark** ← **Run workflow**.
-  يقيس على كل الأنوية ثم 4 خيوط ثم خيط واحد، ويطبع RTF وسرعة الزمن الحقيقي،
-  والعينة الصوتية في Artifacts.
-- محليًا:
-  ```
-  pip install torch --index-url https://download.pytorch.org/whl/cpu
-  pip install pocket-tts huggingface_hub numpy
-  python benchmark.py
-  ```
+## التجربة
+الموقع: https://seeauxyz.github.io/one/
+(لازم تفعيل GitHub Pages مرة واحدة: Settings ← Pages ← Branch: main ← /docs)
 
-النص المقاس: جملة السوق والقهوة بالمصري من غير تشكيل.
-RTF أقل من 1 يعني أسرع من الزمن الحقيقي.
+اكتب النص، اختار صوت جاهز أو استنسخ صوتك، واضغط «ولّد الصوت».
+الموقع بيفتح طلب توليد (Issue) على GitHub، والموديل بيشتغل على معالج
+GitHub Actions ويرجع الصوت في `outputs/` ويظهر في الموقع.
+
+## حدود التشغيل بصراحة
+- مش فوري: كل توليد بياخد عادة 2–5 دقايق (تنزيل أوزان + توليد).
+- المستودع عام: النص وملف صوت الاستنساخ والصوت الناتج ظاهرين للناس.
+- الاستنساخ: ارفع ملف صوتك في `voices/` (5–15 ثانية) واكتب اسمه في الموقع.
+- حد النص 500 حرف في الطلب الواحد.

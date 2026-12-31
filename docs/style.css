@@ -1,0 +1,16 @@
+*{box-sizing:border-box;font-family:system-ui,"Segoe UI",Tahoma,sans-serif}
+body{margin:0;min-height:100vh;background:#050807;color:#e8f5ec;display:grid;place-items:center;padding:20px}
+.card{width:min(640px,100%);background:rgba(16,28,20,.85);border:1px solid #1f4d2e;border-radius:24px;padding:28px;box-shadow:0 20px 60px rgba(0,255,140,.12)}
+h1{margin:0;font-size:34px}h1 span{color:#2ee66b}
+.sub{color:#a9c8b2}
+label{display:block;margin:18px 0 8px;font-weight:700}
+textarea,input{width:100%;background:#0a140d;color:#e8f5ec;border:1px solid #1f4d2e;border-radius:14px;padding:14px;font-size:17px;line-height:1.7}
+.voices{display:flex;flex-wrap:wrap;gap:10px}
+.voices button{background:#0a140d;color:#e8f5ec;border:1px solid #1f4d2e;border-radius:999px;padding:10px 18px;font-size:16px;cursor:pointer}
+.voices button.sel{background:#2ee66b;color:#04120a;font-weight:800;border-color:#2ee66b}
+.go{width:100%;margin-top:22px;background:#2ee66b;color:#04120a;border:0;border-radius:16px;padding:16px;font-size:20px;font-weight:800;cursor:pointer}
+.link{color:#2ee66b;display:inline-block;margin:10px 0}
+.warn{color:#ffcf7d;font-size:14px}
+.status{color:#a9c8b2;min-height:24px}
+audio{width:100%;margin-top:14px}
+.limits{color:#7fa58a;font-size:14px;line-height:1.8;margin-top:22px}

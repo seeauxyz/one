@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>See AI — صوت مصري</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="card">
+  <h1>See AI <span>صوت مصري</span></h1>
+  <p class="sub">اكتب بالمصري، اختار صوت جاهز أو استنسخ صوتك، واسمع النتيجة.</p>
+
+  <label>النص</label>
+  <textarea id="text" rows="4" maxlength="500">انا كنت نازل السوق اجيب طلبات البيت، ولقيت الدنيا زحمة على الاخر، قلت اعدي على صاحبي اشرب معاه قهوة.</textarea>
+
+  <label>الصوت</label>
+  <div class="voices" id="voices">
+    <button data-voice="alba" class="sel">بنت هادية</button>
+    <button data-voice="marius">رجل</button>
+    <button data-voice="javert">رجل واضح</button>
+    <button data-voice="jean">رجل طبيعي</button>
+    <button data-voice="clone">استنسخ صوتي</button>
+  </div>
+
+  <div id="cloneBox" hidden>
+    <p>ارفع ملف صوتك (WAV أو MP3، من 5 لـ15 ثانية، صوتك بس من غير موسيقى) على المستودع، وبعدين اكتب اسم الملف هنا:</p>
+    <a class="link" href="https://github.com/seeauxyz/one/upload/main/voices" target="_blank" rel="noopener">ارفع صوتك هنا</a>
+    <input id="cloneFile" placeholder="اسم الملف، مثال: myvoice.wav">
+    <p class="warn">تنبيه: المستودع عام، فالملف اللي هترفعه هيكون ظاهر للناس. ارفع صوتك انت بس أو صوت صاحبه موافق.</p>
+  </div>
+
+  <button id="go" class="go">ولّد الصوت</button>
+  <p id="status" class="status"></p>
+  <audio id="player" controls hidden></audio>
+  <a id="download" class="link" hidden download>نزّل الصوت</a>
+
+  <p class="limits">إزاي بيشتغل؟ الموقع بيفتح طلب توليد على GitHub، والموديل بيشتغل على معالج GitHub ويرجع الصوت هنا. التوليد بياخد عادة من دقيقتين لخمس دقايق، مش فوري. المستودع عام فالنص والصوت ظاهرين.</p>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

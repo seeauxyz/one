@@ -1,0 +1,29 @@
+name: Egyptian TTS CPU Benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Show CPU
+        run: nproc && lscpu | head -20 && free -h
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install pocket-tts huggingface_hub numpy
+      - name: Benchmark (all cores)
+        run: python benchmark.py
+      - name: Benchmark (4 threads)
+        run: THREADS=4 python benchmark.py
+      - name: Benchmark (1 thread)
+        run: THREADS=1 python benchmark.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sample
+          path: sample.wav

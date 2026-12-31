@@ -3,6 +3,9 @@ import numpy as np
 import torch
 from huggingface_hub import hf_hub_download
 from pocket_tts import TTSModel
+import tokenizers as _tk
+if not hasattr(_tk.Tokenizer, "get_vocab_size"):
+    _tk.Tokenizer.get_vocab_size = lambda self, with_added_tokens=True: len(self.get_vocab(with_added_tokens))
 
 PRESETS = {
     "alba": "hf://kyutai/tts-voices/alba-mackenna/casual.wav",

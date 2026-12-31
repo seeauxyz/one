@@ -1,0 +1,52 @@
+name: Generate Egyptian Voice
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  generate:
+    if: contains(github.event.issue.body, 'see-tts-request')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Parse request
+        id: req
+        env:
+          BODY: ${{ github.event.issue.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          body = os.environ["BODY"]
+          voice = re.search(r"voice:\s*(.+)", body).group(1).strip()
+          text = re.search(r"text:\s*(.+)", body).group(1).strip()
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"voice={voice}\ntext={text}\n")
+          PY
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install pocket-tts huggingface_hub numpy
+      - name: Generate
+        env:
+          VOICE: ${{ steps.req.outputs.voice }}
+          TEXT: ${{ steps.req.outputs.text }}
+          OUT: outputs/issue-${{ github.event.issue.number }}.wav
+        run: python generate.py
+      - name: Commit audio
+        run: |
+          git config user.name "see-ai-bot"
+          git config user.email "actions@github.com"
+          git add outputs/
+          git commit -m "voice for issue #${{ github.event.issue.number }}" || true
+          git push
+      - name: Comment result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue comment ${{ github.event.issue.number }} --body "خلص! اسمع الصوت: https://seeauxyz.github.io/one/?issue=${{ github.event.issue.number }}"
+          gh issue close ${{ github.event.issue.number }}

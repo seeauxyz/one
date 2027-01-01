@@ -7,12 +7,32 @@
 اللي في إيدها الأول)، ولو فيه طلبات مستنية تصحّي جلسة جديدة بعدها.
 الطلب اللي ييجي بعد ما الجلسة وقفت: الوسيط (Worker) يصحّي جلسة جديدة
 تحمّل من الأول، زي ما محمود طلب بالظبط.
+
+نفس الجلسة بتفرّغ صوت كمان (TinyASR العربي بتاع Telegram، Apache-2.0):
+طلب التفريغ Issue فيها علامة see-asr-request واسم ملف في asr-inbox/،
+والنتيجة نص في outputs/asr-<id>.txt. موديل التفريغ بيتحمّل كسولًا
+أول طلب تفريغ بس، فجلسة التوليد لوحدها ما تدفعش تمنه.
+
+الطابور ورقم الطلب: كل طلب له ID من 15 رقمًا بيكتبه الوسيط في جسم
+الطلب، والنتيجة بتتحفظ باسمه (outputs/<id>.wav أو outputs/asr-<id>.txt)
+عشان صاحب الطلب يبحث بيه. الطلبات بتتعالج الأقدم أولًا، وكل نوع له
+عامل واحد بس، فطلبات التوليد بتتعالج واحد ورا التاني وطلبات التفريغ
+واحد ورا التاني، من غير ما طلبين من نفس النوع يشتغلوا مع بعض أبدًا.
+
+توزيع الأنوية (طلب محمود): اللي شغال لوحده ياخد الأنوية الأربعة كلها،
+ولو التوليد والتفريغ اشتغلوا في نفس الوقت التوليد ياخد 3 والتفريغ 1.
+عشان كده كل نوع له عامل (thread) لوحده بيشتغلوا بالتوازي، والتوزيع
+بيتظبط لحظة بداية كل شغلانة، ولو شغلانة بدأت لوحدها بأربعة وبعدين
+التانية دخلت عليها، اللي شغالة بتتقلّص: خيوط PyTorch تنزل ل3، وعملية
+التفريغ تتثبّت على نواة واحدة (CPU affinity) لحد ما التوليد يخلّص.
 """
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -26,6 +46,96 @@ POLL_SECONDS = 2
 # ولا طلب في أول 90 ثانية تقف بدري بدل ما تحجز الجهاز نص ساعة على الفاضي.
 EMPTY_GRACE_SECONDS = 90
 MARKER = "see-tts-request"
+ASR_MARKER = "see-asr-request"
+# مشغّل TinyASR وموديلاته: سير العمل بيبني المشغّل وينزّل الحزمة العربية
+ASR_BIN = os.environ.get("ASR_BIN", "./asr_run")
+ASR_MODEL = os.environ.get("ASR_MODEL", "asr-models/ar.tzf")
+ASR_VAD = os.environ.get("ASR_VAD", "asr-models/silero_vad.onnx")
+ASR_LANG = os.environ.get("ASR_LANG", "ar-EG")
+
+# توزيع الأنوية: جهاز GitHub Actions أربع أنوية. لوحده = 4،
+# ومع بعض: توليد الصوت 3 + التفريغ 1.
+TOTAL_CORES = max(1, min(4, int(os.environ.get("TOTAL_CORES", "4")),
+                         os.cpu_count() or 4))
+SOLO_CORES = TOTAL_CORES
+TTS_SHARED_CORES = max(1, TOTAL_CORES - 1)
+ASR_SHARED_CORES = 1
+try:
+    AFFINITY = sorted(os.sched_getaffinity(0))
+except (AttributeError, OSError):
+    AFFINITY = list(range(TOTAL_CORES))
+ASR_SHARED_CPU = {AFFINITY[-1]}  # آخر نواة للتفريغ وقت المشاركة
+
+GIT_LOCK = threading.RLock()  # عمليات git ما تتعملش من عاملين في نفس الوقت
+_state_lock = threading.Lock()
+_state = {"tts_busy": False, "asr_busy": False, "asr_pid": None}
+
+
+def set_tts_threads(n):
+    import torch
+
+    torch.set_num_threads(n)
+    print(f"cores: tts={n}", flush=True)
+
+
+def _pin_asr(pid, cpus):
+    if not pid:
+        return
+    try:
+        os.sched_setaffinity(pid, cpus)
+        print(f"cores: asr pinned to {sorted(cpus)}", flush=True)
+    except (AttributeError, OSError) as e:
+        print(f"cores: asr affinity failed: {e}", file=sys.stderr, flush=True)
+
+
+def begin_tts():
+    """بداية توليد: 4 لو التفريغ مش شغال، 3 لو شغال (وهو يتثبّت على نواة)."""
+    with _state_lock:
+        _state["tts_busy"] = True
+        shared = _state["asr_busy"]
+        pid = _state["asr_pid"]
+    if shared:
+        _pin_asr(pid, ASR_SHARED_CPU)
+    n = TTS_SHARED_CORES if shared else SOLO_CORES
+    set_tts_threads(n)
+    return n
+
+
+def end_tts():
+    with _state_lock:
+        _state["tts_busy"] = False
+        pid = _state["asr_pid"] if _state["asr_busy"] else None
+    if pid:  # التفريغ بقى لوحده، يرجع ياخد الأنوية كلها
+        _pin_asr(pid, set(AFFINITY))
+
+
+def begin_asr():
+    """بداية تفريغ: 4 لو التوليد مش شغال، 1 لو شغال (وهو ينزل ل3)."""
+    with _state_lock:
+        _state["asr_busy"] = True
+        shared = _state["tts_busy"]
+    if shared:
+        set_tts_threads(TTS_SHARED_CORES)
+    n = ASR_SHARED_CORES if shared else SOLO_CORES
+    print(f"cores: asr={n}", flush=True)
+    return n
+
+
+def register_asr_pid(pid):
+    with _state_lock:
+        _state["asr_pid"] = pid
+        shared = _state["tts_busy"]
+    if shared:
+        _pin_asr(pid, ASR_SHARED_CPU)
+
+
+def end_asr():
+    with _state_lock:
+        _state["asr_busy"] = False
+        _state["asr_pid"] = None
+        shared = _state["tts_busy"]
+    if shared:  # التوليد بقى لوحده، يرجع للأربعة
+        set_tts_threads(SOLO_CORES)
 
 PRESETS = {
     "alba": "hf://kyutai/tts-voices/alba-mackenna/casual.wav",
@@ -65,16 +175,35 @@ def parse_request(body):
     return voice.group(1).strip(), text.group(1).strip()[:500]
 
 
+REQUEST_ID_RE = re.compile(r"\bid:\s*(\d{15})\b")
+
+
+def request_id(issue):
+    """ID الطلب (15 رقمًا) من جسم الطلب، أو None للطلبات القديمة."""
+    m = REQUEST_ID_RE.search(issue.get("body") or "")
+    return m.group(1) if m else None
+
+
+def output_name(issue, kind):
+    """اسم ملف النتيجة برقم الطلب، والطلبات القديمة من غير ID برقم الـIssue."""
+    rid = request_id(issue)
+    if kind == "asr":
+        return f"asr-{rid}.txt" if rid else f"asr-{issue['number']}.txt"
+    return f"{rid}.wav" if rid else f"issue-{issue['number']}.wav"
+
+
 def pending_requests(etag):
-    """أقدم طلب مفتوح الأول. بيرجع (قائمة الطلبات أو None لو ما فيش جديد, etag)."""
+    """أقدم طلب مفتوح الأول (طابور FIFO). أقدم 100 طلب يكفوا: اللي يخلص
+    ويتقفل يفسح مكان للي بعده في الصفحة الأولى. بيرجع (القائمة أو None, etag)."""
     status, new_etag, issues = api(
-        "GET", "/issues?state=open&sort=created&direction=asc&per_page=20", etag=etag
+        "GET", "/issues?state=open&sort=created&direction=asc&per_page=100", etag=etag
     )
     if status == 304:
         return None, etag
     reqs = [
         i for i in issues
-        if MARKER in (i.get("body") or "") and "pull_request" not in i
+        if (MARKER in (i.get("body") or "") or ASR_MARKER in (i.get("body") or ""))
+        and "pull_request" not in i
     ]
     return reqs, new_etag
 
@@ -85,21 +214,23 @@ def git(*args, check=True):
 
 def pull_latest():
     # ملف صوت استنساخ ممكن يكون اترفع بعد ما الجلسة بدأت، فنجيب الجديد
-    git("pull", "--rebase", "origin", "main", check=False)
+    with GIT_LOCK:
+        git("pull", "--rebase", "origin", "main", check=False)
 
 
 def push_output(issue_number):
-    git("config", "user.name", "see-ai-bot")
-    git("config", "user.email", "actions@github.com")
-    git("add", "outputs/")
-    if git("diff", "--cached", "--quiet", check=False).returncode == 0:
-        return
-    git("commit", "-m", f"voice for issue #{issue_number}")
-    for _ in range(3):
-        if git("push", check=False).returncode == 0:
+    with GIT_LOCK:
+        git("config", "user.name", "see-ai-bot")
+        git("config", "user.email", "actions@github.com")
+        git("add", "outputs/")
+        if git("diff", "--cached", "--quiet", check=False).returncode == 0:
             return
-        pull_latest()  # حد رفع صوت استنساخ في النص، ندمج ونحاول تاني
-    raise RuntimeError("git push failed")
+        git("commit", "-m", f"result for issue #{issue_number}")
+        for _ in range(3):
+            if git("push", check=False).returncode == 0:
+                return
+            pull_latest()  # حد رفع صوت استنساخ في النص، ندمج ونحاول تاني
+        raise RuntimeError("git push failed")
 
 
 def close_issue(number, comment):
@@ -107,12 +238,23 @@ def close_issue(number, comment):
     api("PATCH", f"/issues/{number}", {"state": "closed"})
 
 
+def write_error(issue, message):
+    """ملف خطأ برقم الطلب، عشان البحث بالرقم يقول فشل بدل ما يقول مش موجود."""
+    rid = request_id(issue)
+    if not rid:
+        return
+    os.makedirs("outputs", exist_ok=True)
+    with open(f"outputs/{rid}.error.txt", "w", encoding="utf-8") as f:
+        f.write(message + "\n")
+    push_output(issue["number"])
+
+
 def load_model():
     import torch
     from huggingface_hub import hf_hub_download
     from pocket_tts import TTSModel
 
-    torch.set_num_threads(os.cpu_count() or 4)
+    torch.set_num_threads(SOLO_CORES)
     weights = hf_hub_download("lookbe/pocket-tts-6l", "egyptian/model.safetensors")
     tokenizer = hf_hub_download("lookbe/pocket-tts-6l", "egyptian/tokenizer.json")
     cfg = open("egyptian.yaml").read().replace("WEIGHTS_PATH", weights).replace(
@@ -143,28 +285,100 @@ def generate(model, states, voice, text):
     return (np.clip(audio.numpy(), -1, 1) * 32767).astype(np.int16)
 
 
+def parse_asr_output(stdout):
+    """مخرجات المشغّل: سطر JSON لكل مقطع، كل مقطع قائمة كلمات بتوقيتاتها."""
+    words = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("["):
+            continue
+        for w in json.loads(line):
+            t = (w.get("text") or "").strip()
+            if t:
+                words.append(t)
+    return " ".join(words)
+
+
+def transcribe_file(path, threads):
+    """فك أي صيغة صوت لـ16kHz أحادي float32 بـffmpeg، وفرّغ بـTinyASR.
+    threads = نصيب التفريغ من الأنوية (4 لوحده، 1 لو التوليد شغال معاه)."""
+    raw = path + ".f32"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-threads", str(threads), "-i", path,
+         "-ac", "1", "-ar", "16000", "-f", "f32le", raw],
+        check=True, capture_output=True, text=True, timeout=300,
+    )
+    try:
+        proc = subprocess.Popen(
+            [ASR_BIN, ASR_MODEL, ASR_VAD, raw, ASR_LANG, str(threads)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        register_asr_pid(proc.pid)  # لو التوليد دخل في النص يتثبّت على نواة
+        stdout, stderr = proc.communicate(timeout=1800)
+        if proc.returncode != 0:
+            raise RuntimeError(f"asr_run failed: {stderr.strip()[-500:]}")
+    finally:
+        if os.path.exists(raw):
+            os.remove(raw)
+    print(stderr.strip().splitlines()[-1] if stderr.strip() else "",
+          flush=True)
+    return parse_asr_output(stdout)
+
+
+def handle_asr(issue):
+    number = issue["number"]
+    m = re.search(r"file:\s*(\S+)", issue.get("body") or "")
+    if not m:
+        write_error(issue, "طلب تفريغ غير صالح.")
+        close_issue(number, "طلب تفريغ غير صالح.")
+        return
+    pull_latest()  # ملف الصوت اترفع بعد بداية الجلسة غالبًا
+    src = os.path.join("asr-inbox", os.path.basename(m.group(1)))
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"ملف الصوت مش موجود: {src}")
+    threads = begin_asr()
+    try:
+        text = transcribe_file(src, threads)
+    finally:
+        end_asr()
+    os.makedirs("outputs", exist_ok=True)
+    with open(f"outputs/{output_name(issue, 'asr')}", "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    push_output(number)
+    rid = request_id(issue)
+    link = (f"https://seeauxyz.github.io/one/?id={rid}" if rid
+            else f"https://seeauxyz.github.io/one/?asr={number}")
+    close_issue(number, f"خلص التفريغ! رقم الطلب {rid}، شوفه: {link}")
+    print(f"done asr issue #{number} id={rid}: {len(text)} chars", flush=True)
+
+
 def handle(model, states, issue):
     number = issue["number"]
     parsed = parse_request(issue.get("body"))
     if not parsed:
+        write_error(issue, "طلب غير صالح.")
         close_issue(number, "طلب غير صالح.")
         return
     voice, text = parsed
     pull_latest()
-    pcm = generate(model, states, voice, text)
+    begin_tts()
+    try:
+        pcm = generate(model, states, voice, text)
+    finally:
+        end_tts()
     os.makedirs("outputs", exist_ok=True)
-    out = f"outputs/issue-{number}.wav"
+    out = f"outputs/{output_name(issue, 'tts')}"
     with wave.open(out, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(model.sample_rate)
         w.writeframes(pcm.tobytes())
     push_output(number)
-    close_issue(
-        number,
-        f"خلص! اسمع الصوت: https://seeauxyz.github.io/one/?issue={number}",
-    )
-    print(f"done issue #{number}", flush=True)
+    rid = request_id(issue)
+    link = (f"https://seeauxyz.github.io/one/?id={rid}" if rid
+            else f"https://seeauxyz.github.io/one/?issue={number}")
+    close_issue(number, f"خلص! رقم الطلب {rid}، اسمع الصوت: {link}")
+    print(f"done issue #{number} id={rid}", flush=True)
 
 
 def dispatch_successor():
@@ -184,10 +398,58 @@ def main():
     states = {}
     start = time.time()
     deadline = start + SESSION_MINUTES * 60
-    processed = 0
     etag = None
-    print(f"warm session ready, {SESSION_MINUTES:.0f} minutes", flush=True)
+    seen = set()
+    counters = {"enqueued": 0, "processed": 0, "skipped": 0}
+    counter_lock = threading.Lock()
+    stop = threading.Event()  # بعد النص ساعة: اللي في الإيد يخلّص، والباقي للجلسة الجاية
+    tts_q, asr_q = queue.Queue(), queue.Queue()
+    print(f"warm session ready, {SESSION_MINUTES:.0f} minutes, "
+          f"cores solo={SOLO_CORES} shared tts={TTS_SHARED_CORES} "
+          f"asr={ASR_SHARED_CORES}", flush=True)
 
+    def bump(key):
+        with counter_lock:
+            counters[key] += 1
+
+    def worker(q, fn):
+        while True:
+            issue = q.get()
+            try:
+                if issue is None:
+                    return
+                if stop.is_set():
+                    bump("skipped")  # ما بدأش قبل نهاية النص ساعة، للجلسة الجاية
+                    continue
+                try:
+                    fn(issue)
+                except Exception as e:
+                    print(f"issue #{issue['number']} id={request_id(issue)} "
+                          f"failed: {e}", file=sys.stderr, flush=True)
+                    try:
+                        write_error(issue, f"حصلت مشكلة في المعالجة: {e}")
+                    except Exception:
+                        pass
+                    try:
+                        close_issue(issue["number"], f"حصلت مشكلة في المعالجة: {e}")
+                    except Exception:
+                        pass
+                bump("processed")
+            finally:
+                q.task_done()
+
+    # عامل للتوليد وعامل للتفريغ بيشتغلوا بالتوازي، وتوزيع الأنوية
+    # بينهم بيتظبط في begin_tts/begin_asr لحظة بداية كل شغلانة.
+    threads = [
+        threading.Thread(target=worker, args=(tts_q, lambda i: handle(model, states, i)),
+                         name="tts-worker", daemon=True),
+        threading.Thread(target=worker, args=(asr_q, handle_asr),
+                         name="asr-worker", daemon=True),
+    ]
+    for t in threads:
+        t.start()
+
+    empty_exit = False
     while time.time() < deadline:
         try:
             reqs, etag = pending_requests(etag)
@@ -195,23 +457,36 @@ def main():
             print(f"poll failed: {e}", file=sys.stderr, flush=True)
             reqs = None
         if reqs:
-            for issue in reqs:  # نخلّص اللي وصل حتى لو عدّينا المعاد في النص
-                try:
-                    handle(model, states, issue)
-                except Exception as e:
-                    print(f"issue #{issue['number']} failed: {e}",
-                          file=sys.stderr, flush=True)
-                    try:
-                        close_issue(issue["number"], f"حصلت مشكلة في التوليد: {e}")
-                    except Exception:
-                        pass
-                processed += 1
+            for issue in reqs:
+                if issue["number"] in seen:
+                    continue
+                seen.add(issue["number"])
+                bump("enqueued")
+                # طابور FIFO لكل نوع: الأقدم أولًا، وعامل واحد لكل نوع
+                # فكل طلب يتعالج لوحده من غير مزاحمة من نفس نوعه.
+                if ASR_MARKER in (issue.get("body") or ""):
+                    asr_q.put(issue)
+                    kind, q = "asr", asr_q
+                else:
+                    tts_q.put(issue)
+                    kind, q = "tts", tts_q
+                print(f"queued {kind} issue #{issue['number']} "
+                      f"id={request_id(issue)} waiting={q.qsize()}",
+                      flush=True)
             etag = None  # القائمة اتغيرت، نسأل من غير كاش
-            continue
-        if processed == 0 and time.time() - start > EMPTY_GRACE_SECONDS:
+        if counters["enqueued"] == 0 and time.time() - start > EMPTY_GRACE_SECONDS:
             print("no requests, duplicate session exiting early", flush=True)
-            return
+            empty_exit = True
+            break
         time.sleep(POLL_SECONDS)
+
+    stop.set()
+    tts_q.put(None)
+    asr_q.put(None)
+    for t in threads:
+        t.join()  # الشغلانة اللي في الإيد تخلّص حتى لو عدّينا المعاد
+    if empty_exit:
+        return
 
     # النص ساعة خلصت: نقف، بس لو فيه طلب مستني نصحّي جلسة جديدة ليه
     try:
@@ -220,7 +495,8 @@ def main():
             dispatch_successor()
     except Exception as e:
         print(f"final check failed: {e}", file=sys.stderr, flush=True)
-    print(f"session over, processed {processed}", flush=True)
+    print(f"session over, processed {counters['processed']}, "
+          f"skipped {counters['skipped']}", flush=True)
 
 
 if __name__ == "__main__":

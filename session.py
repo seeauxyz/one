@@ -26,12 +26,14 @@
 التانية دخلت عليها، اللي شغالة بتتقلّص: خيوط PyTorch تنزل ل3، وعملية
 التفريغ تتثبّت على نواة واحدة (CPU affinity) لحد ما التوليد يخلّص.
 """
+import hashlib
 import json
 import os
 import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -179,9 +181,19 @@ REQUEST_ID_RE = re.compile(r"\bid:\s*(\d{15})\b")
 
 
 def request_id(issue):
-    """ID الطلب (15 رقمًا) من جسم الطلب، أو None للطلبات القديمة."""
+    """ID الطلب (15 رقمًا) من جسم الطلب أو عنوانه، أو None للقديمة.
+    العنوان احتياطي: الوسيط بيكتب الرقم في العنوان كمان، فلو صيغة
+    الجسم اتغيرت النتيجة لسه تتحفظ برقم الطلب مش برقم الـIssue."""
     m = REQUEST_ID_RE.search(issue.get("body") or "")
+    if not m:
+        m = re.search(r"\b(\d{15})\b", issue.get("title") or "")
     return m.group(1) if m else None
+
+
+class DeferredRequest(Exception):
+    """طلب الجلسة دي ما تقدرش تعالجه (مثلًا جلسة قديمة من قبل ما
+    التفريغ يضاف ومفيهاش مشغّل TinyASR): يفضل مفتوح للجلسة الجاية
+    بدل ما يتقفل بخطأ ويضيع على صاحبه."""
 
 
 def output_name(issue, kind):
@@ -264,6 +276,47 @@ def load_model():
     return TTSModel.load_model(config="egyptian_local.yaml")
 
 
+def normalize_clone_ref(ref, sample_rate):
+    """حوّل ملف صوت الاستنساخ لـWAV أحادي بمعدل عينة الموديل بـffmpeg.
+
+    الموقع بيقبل MP3/OGG/M4A/FLAC/WEBM، بس pocket_tts بيقرأ الملف
+    المرجعي بـsoundfile اللي ما بيقراش MP3 أصلًا، فالاستنساخ بملف
+    MP3 كان بيقع. التحويل هنا بيخلي أي صيغة مقبولة في الموقع تشتغل،
+    وبيظبط كمان WAV غريب (ستيريو/معدل عينة مختلف). النتيجة بتتخزن
+    بره المستودع بمفتاح من حجم الملف ووقت تعديله، فما تتلخبطش مع
+    رفع النتائج ولا تتعاد لو نفس الملف اتطلب تاني."""
+    st = os.stat(ref)
+    key = hashlib.sha256(
+        f"{os.path.abspath(ref)}:{st.st_size}:{st.st_mtime_ns}".encode()
+    ).hexdigest()[:16]
+    cache_dir = os.path.join(tempfile.gettempdir(), "see-clone-cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.splitext(os.path.basename(ref))[0])
+    out = os.path.join(cache_dir, f"{stem}-{key}.wav")
+    if os.path.isfile(out) and os.path.getsize(out) > 0:
+        return out
+    tmp = out + ".tmp.wav"
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", ref,
+             "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le", tmp],
+            check=True, capture_output=True, text=True, timeout=120,
+        )
+        os.replace(tmp, out)
+        return out
+    except (OSError, subprocess.SubprocessError) as e:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        # WAV سليم ممكن يعدي من غير تحويل؛ غير كده الخطأ واضح لصاحب الطلب
+        if ref.lower().endswith(".wav"):
+            print(f"clone convert failed, using original wav: {e}",
+                  file=sys.stderr, flush=True)
+            return ref
+        raise RuntimeError(
+            f"ما قدرناش نقرأ ملف الصوت ({os.path.basename(ref)})، "
+            f"جرّب ملف WAV أو MP3 سليم") from e
+
+
 def generate(model, states, voice, text):
     import numpy as np
 
@@ -273,6 +326,7 @@ def generate(model, states, voice, text):
         ref = os.path.join("voices", os.path.basename(voice[6:].strip()))
         if not os.path.isfile(ref):
             raise FileNotFoundError(f"ملف الصوت مش موجود: {ref}")
+        ref = normalize_clone_ref(ref, model.sample_rate)
     else:
         ref = PRESETS.get(voice, PRESETS["alba"])
     # حالة الصوت تتحسب مرة وتتخزن، فالطلب اللي بعده بنفس الصوت أسرع
@@ -325,7 +379,20 @@ def transcribe_file(path, threads):
     return parse_asr_output(stdout)
 
 
+def asr_assets_ready():
+    return (os.path.isfile(ASR_BIN) and os.access(ASR_BIN, os.X_OK)
+            and os.path.isfile(ASR_MODEL) and os.path.isfile(ASR_VAD))
+
+
 def handle_asr(issue):
+    # جلسة بدأت قبل إضافة التفريغ (أو بناء المشغّل فشل فيها) مفيهاش
+    # أصول TinyASR: ما نقفلش الطلب بخطأ، نسيبه مفتوح والجلسة الجاية
+    # (الوسيط بيصحّيها لما يلاقي الجلسة الصاحية أقدم من آخر كود)
+    # تلقطه وتفرّغه. ده اللي علّق طلب تفريغ في الطابور قبل كده.
+    if not asr_assets_ready():
+        raise DeferredRequest(
+            f"asr assets missing in this session "
+            f"(bin={ASR_BIN} model={ASR_MODEL} vad={ASR_VAD})")
     number = issue["number"]
     m = re.search(r"file:\s*(\S+)", issue.get("body") or "")
     if not m:
@@ -390,17 +457,65 @@ def dispatch_successor():
         print(f"successor dispatch failed: {e}", file=sys.stderr, flush=True)
 
 
+SESSION_FILE = os.path.abspath(__file__)
+
+
+def _session_code_hash():
+    try:
+        with open(SESSION_FILE, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def maybe_self_update(start, deadline, saw_request):
+    """لو session.py اتحدث في المستودع والجلسة صاحية، أعد تشغيل
+    الجلسة بالكود الجديد بدل ما تفضل نص ساعة بكود قديم ما يعرفش
+    طلبات جديدة (ده اللي علّق التفريغ: جلسة من قبل إضافته).
+    بيتنادى بس والجلسة فاضية تمامًا، وبيحافظ على معاد نهاية النص
+    ساعة الأصلي. بيرجع hash الكود الحالي لو ما عملش إعادة تشغيل."""
+    pull_latest()
+    current = _session_code_hash()
+    if (not current or current == _session_code_hash_at_start
+            or current == _self_update_attempted[0]):
+        return current
+    _self_update_attempted[0] = current  # محاولة واحدة لكل نسخة كود
+    # اتأكد إن الكود الجديد سليم نحويًا قبل ما نرمي الجلسة الشغالة
+    check = subprocess.run(
+        [sys.executable, "-m", "py_compile", SESSION_FILE],
+        capture_output=True, text=True)
+    if check.returncode != 0:
+        print(f"self-update skipped, new code broken: {check.stderr[-300:]}",
+              file=sys.stderr, flush=True)
+        return current
+    print("session code updated in repo, restarting session with new code",
+          flush=True)
+    os.environ["SESSION_START_EPOCH"] = str(start)
+    os.environ["SESSION_DEADLINE_EPOCH"] = str(deadline)
+    os.environ["SESSION_SAW_REQUEST"] = "1" if saw_request else "0"
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, SESSION_FILE])
+
+
+_session_code_hash_at_start = _session_code_hash()
+_self_update_attempted = [None]
+
+
 def main():
     if not TOKEN:
         sys.exit("GH_TOKEN missing")
     print("loading model once...", flush=True)
     model = load_model()
     states = {}
-    start = time.time()
-    deadline = start + SESSION_MINUTES * 60
+    # بعد إعادة تشغيل ذاتية (تحديث كود) النص ساعة بتكمل من أصلها
+    start = float(os.environ.get("SESSION_START_EPOCH") or time.time())
+    deadline = float(os.environ.get("SESSION_DEADLINE_EPOCH")
+                     or start + SESSION_MINUTES * 60)
     etag = None
     seen = set()
-    counters = {"enqueued": 0, "processed": 0, "skipped": 0}
+    counters = {"enqueued": 0, "processed": 0, "skipped": 0, "active": 0}
+    saw_request_before = os.environ.get("SESSION_SAW_REQUEST") == "1"
     counter_lock = threading.Lock()
     stop = threading.Event()  # بعد النص ساعة: اللي في الإيد يخلّص، والباقي للجلسة الجاية
     tts_q, asr_q = queue.Queue(), queue.Queue()
@@ -421,8 +536,15 @@ def main():
                 if stop.is_set():
                     bump("skipped")  # ما بدأش قبل نهاية النص ساعة، للجلسة الجاية
                     continue
+                bump("active")
                 try:
                     fn(issue)
+                except DeferredRequest as e:
+                    # الجلسة دي ما تقدرش تعالجه: يفضل مفتوح للجلسة
+                    # الجاية، من غير ملف خطأ ولا قفل
+                    print(f"issue #{issue['number']} id={request_id(issue)} "
+                          f"deferred to next session: {e}", flush=True)
+                    bump("skipped")
                 except Exception as e:
                     print(f"issue #{issue['number']} id={request_id(issue)} "
                           f"failed: {e}", file=sys.stderr, flush=True)
@@ -434,7 +556,11 @@ def main():
                         close_issue(issue["number"], f"حصلت مشكلة في المعالجة: {e}")
                     except Exception:
                         pass
-                bump("processed")
+                else:
+                    bump("processed")
+                finally:
+                    with counter_lock:
+                        counters["active"] -= 1
             finally:
                 q.task_done()
 
@@ -450,6 +576,7 @@ def main():
         t.start()
 
     empty_exit = False
+    last_update_check = time.time()
     while time.time() < deadline:
         try:
             reqs, etag = pending_requests(etag)
@@ -474,10 +601,27 @@ def main():
                       f"id={request_id(issue)} waiting={q.qsize()}",
                       flush=True)
             etag = None  # القائمة اتغيرت، نسأل من غير كاش
-        if counters["enqueued"] == 0 and time.time() - start > EMPTY_GRACE_SECONDS:
+        if (counters["enqueued"] == 0 and not saw_request_before
+                and time.time() - start > EMPTY_GRACE_SECONDS):
             print("no requests, duplicate session exiting early", flush=True)
             empty_exit = True
             break
+        # تحديث ذاتي: لو الكود اتغير في المستودع والجلسة فاضية تمامًا
+        # (مفيش طلب في الإيد ولا في الطابور) ولسه فاضل وقت يستاهل،
+        # أعد التشغيل بالكود الجديد. الطلبات المفتوحة بتفضل مفتوحة
+        # والجلسة الجديدة بتلقطها، فمفيش طلب بيضيع في النص.
+        if (time.time() - last_update_check >= 30
+                and deadline - time.time() > 120
+                and tts_q.empty() and asr_q.empty()
+                and counters["active"] == 0):
+            last_update_check = time.time()
+            try:
+                maybe_self_update(
+                    start, deadline,
+                    saw_request_before or counters["enqueued"] > 0)
+            except Exception as e:
+                print(f"self-update check failed: {e}",
+                      file=sys.stderr, flush=True)
         time.sleep(POLL_SECONDS)
 
     stop.set()

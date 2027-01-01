@@ -171,10 +171,42 @@ def api(method, path, body=None, etag=None):
 
 def parse_request(body):
     voice = re.search(r"voice:\s*(.+)", body or "")
-    text = re.search(r"text:\s*(.+)", body or "")
+    # النص ممكن يكون متعدد الأسطر: خد كل اللي بعد text: لحد علامة
+    # الطلب، مش أول سطر بس (كان بيضيع باقي النص بصمت).
+    text = re.search(r"text:\s*(.*?)\s*<!--", body or "", re.DOTALL)
+    if not text:
+        text = re.search(r"text:\s*(.+)", body or "", re.DOTALL)
     if not voice or not text:
         return None
     return voice.group(1).strip(), text.group(1).strip()[:500]
+
+
+def split_text(text, limit=160):
+    """قطّع النص الطويل على حدود جمل/فواصل لقطع يقدر الموديل
+    يولّدها مرة واحدة من غير ما يعلّق أو يقطع الكلام."""
+    parts = re.split(r"(?<=[.!؟?،؛\n])\s+", text.strip())
+    chunks, cur = [], ""
+    for part in parts:
+        part = part.strip()
+        while len(part) > limit:  # جملة واحدة أطول من الحد: اقطع عند مسافة
+            cut = part.rfind(" ", 0, limit)
+            if cut <= 0:
+                cut = limit
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(part[:cut].strip())
+            part = part[cut:].strip()
+        if not part:
+            continue
+        if cur and len(cur) + 1 + len(part) > limit:
+            chunks.append(cur)
+            cur = part
+        else:
+            cur = f"{cur} {part}".strip()
+    if cur:
+        chunks.append(cur)
+    return chunks or [text.strip()]
 
 
 REQUEST_ID_RE = re.compile(r"\bid:\s*(\d{15})\b")
@@ -332,20 +364,32 @@ def generate(model, states, voice, text):
     # حالة الصوت تتحسب مرة وتتخزن، فالطلب اللي بعده بنفس الصوت أسرع
     if ref not in states:
         states[ref] = model.get_state_for_audio_prompt(ref)
-    # حارس الناتج الفارغ: لو الموديل وقف فورًا وطلّع صمت أو مقطع
-    # أقصر من عُشر ثانية، نعيد المحاولة مرة، ولو فضل فارغًا نفشل
-    # بخطأ واضح بدل ما نحفظ ملفًا فارغًا ونقول للزائر «خلص».
-    for attempt in (1, 2):
-        t0 = time.time()
-        audio = model.generate_audio(states[ref], text)
-        pcm = (np.clip(audio.numpy(), -1, 1) * 32767).astype(np.int16)
-        ok, why = validate_pcm(pcm, model.sample_rate)
-        print(f"audio {len(pcm)/model.sample_rate:.2f}s "
-              f"generation {time.time()-t0:.2f}s attempt={attempt} {why}",
-              flush=True)
-        if ok:
-            return pcm
-    raise RuntimeError("الموديل طلّع صوت فارغ، جرّب تاني أو غيّر النص")
+    # النص الطويل يتولّد قطعًا على حدود الجمل ويتلزق بسكوت قصير،
+    # بدل نداء واحد بـ500 حرف ممكن يعلّق أو يقطع الكلام.
+    chunks = split_text(text)
+    pieces = []
+    for i, chunk in enumerate(chunks):
+        # حارس الناتج الفارغ: لو الموديل وقف فورًا وطلّع صمت أو مقطع
+        # أقصر من عُشر ثانية، نعيد المحاولة مرة، ولو فضل فارغًا نفشل
+        # بخطأ واضح بدل ما نحفظ ملفًا فارغًا ونقول للزائر «خلص».
+        for attempt in (1, 2):
+            t0 = time.time()
+            audio = model.generate_audio(states[ref], chunk)
+            pcm = (np.clip(audio.numpy(), -1, 1) * 32767).astype(np.int16)
+            ok, why = validate_pcm(pcm, model.sample_rate)
+            print(f"chunk {i + 1}/{len(chunks)} "
+                  f"audio {len(pcm)/model.sample_rate:.2f}s "
+                  f"generation {time.time()-t0:.2f}s attempt={attempt} {why}",
+                  flush=True)
+            if ok:
+                pieces.append(pcm)
+                break
+        else:
+            raise RuntimeError("الموديل طلّع صوت فارغ، جرّب تاني أو غيّر النص")
+        if i + 1 < len(chunks):
+            pieces.append(np.zeros(int(model.sample_rate * 0.15),
+                                   dtype=np.int16))
+    return np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
 
 
 def validate_pcm(pcm, sample_rate):

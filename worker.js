@@ -317,7 +317,10 @@ async function latestCodeTime(env) {
 
 async function sessionRuns(env) {
   const byStatus = {};
-  for (const status of ["in_progress", "queued"]) {
+  // "pending" هي حالة الجلسة المستنية في طابور concurrency، مش
+  // "queued" بس: من غيرها الوسيط كان بيصحّي جلسة جديدة كل ما
+  // يسأل، فاتكومت جلسات مكررة ورا بعض (تشغيلات 9-15).
+  for (const status of ["in_progress", "queued", "pending"]) {
     const r = await fetch(
       `https://api.github.com/repos/${REPO}/actions/workflows/generate.yml/runs?status=${status}&per_page=5`,
       { headers: ghHeaders(env) });
@@ -338,7 +341,7 @@ async function sessionState(env) {
   const [runs, codeTime] = await Promise.all(
     [sessionRuns(env), latestCodeTime(env)]);
   const running = runs.in_progress || [];
-  const queued = runs.queued || [];
+  const queued = [...(runs.queued || []), ...(runs.pending || [])];
   return {
     warm: running.some(r => runIsCurrent(r, codeTime)),
     stale: running.length > 0 &&

@@ -24,9 +24,8 @@
   </div>
 
   <div id="cloneBox" hidden>
-    <p>ارفع ملف صوتك (WAV أو MP3، من 5 لـ15 ثانية، صوتك بس من غير موسيقى) على المستودع، وبعدين اكتب اسم الملف هنا:</p>
-    <a class="link" href="https://github.com/seeauxyz/one/upload/main/voices" target="_blank" rel="noopener">ارفع صوتك هنا</a>
-    <input id="cloneFile" placeholder="اسم الملف، مثال: myvoice.wav">
+    <p>اختار ملف صوتك من جهازك (WAV أو MP3، من 5 لـ15 ثانية، صوتك بس من غير موسيقى)، وهيترفع من هنا على طول:</p>
+    <input id="cloneFile" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac">
     <p class="warn">تنبيه: المستودع عام، فالملف اللي هترفعه هيكون ظاهر للناس. ارفع صوتك انت بس أو صوت صاحبه موافق.</p>
   </div>
 
@@ -35,7 +34,7 @@
   <audio id="player" controls hidden></audio>
   <a id="download" class="link" hidden download>نزّل الصوت</a>
 
-  <p class="limits">إزاي بيشتغل؟ الموقع بيفتح طلب توليد على GitHub، والموديل بيشتغل على معالج GitHub ويرجع الصوت هنا. التوليد بياخد عادة من دقيقتين لخمس دقايق، مش فوري. المستودع عام فالنص والصوت ظاهرين.</p>
+  <p class="limits">إزاي بيشتغل؟ أول طلب بيصحّي جلسة على معالج GitHub تحمّل الموديل (حوالي دقيقة) وتفضل صاحية نص ساعة، وأي طلب جوّه النص ساعة بيولّد على طول. بعدها الجلسة بتقف، والطلب اللي بعده بيصحّيها من تاني. المستودع عام فالنص والصوت ظاهرين.</p>
 </main>
 <script src="app.js"></script>
 </body>

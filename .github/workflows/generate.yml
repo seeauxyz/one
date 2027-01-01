@@ -1,52 +1,31 @@
 name: Generate Egyptian Voice
+# جلسة دافئة: الوسيط (Cloudflare Worker) يصحّيها بـworkflow_dispatch
+# أول طلب، فتفضل شغالة 30 دقيقة تولّد أي طلب يوصلها فورًا من غير
+# إعادة تحميل، وبعدين تقف. الطلب اللي بعدها يصحّي جلسة جديدة.
 on:
-  issues:
-    types: [opened]
+  workflow_dispatch:
 permissions:
-  contents: write
-  issues: write
+  contents: write   # رفع النتيجة في outputs/ وجلب أصوات الاستنساخ الجديدة
+  issues: write     # قراءة الطلبات وقفلها بعد التوليد
+  actions: write    # تصحية جلسة تالية لو فيه طلب مستني بعد النص ساعة
+concurrency:
+  group: warm-session   # جلسة واحدة بس في نفس الوقت
+  cancel-in-progress: false
 jobs:
-  generate:
-    if: contains(github.event.issue.body, 'see-tts-request')
+  session:
     runs-on: ubuntu-latest
+    timeout-minutes: 40   # تثبيت + تحميل موديل + 30 دقيقة جلسة + هامش
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Parse request
-        id: req
-        env:
-          BODY: ${{ github.event.issue.body }}
+      - name: Install (pinned, same as proven sandbox versions)
         run: |
-          python3 - <<'PY'
-          import os, re
-          body = os.environ["BODY"]
-          voice = re.search(r"voice:\s*(.+)", body).group(1).strip()
-          text = re.search(r"text:\s*(.+)", body).group(1).strip()
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"voice={voice}\ntext={text}\n")
-          PY
-      - name: Install
-        run: |
-          pip install "torch==2.16.0" --index-url https://download.pytorch.org/whl/cpu
-          pip install "pocket-tts==3.3.0" "tokenizers==0.23.3" "huggingface_hub==2.9.0" "numpy==2.6.0" "safetensors==0.8.0" "sentencepiece==0.2.3"
-      - name: Generate
-        env:
-          VOICE: ${{ steps.req.outputs.voice }}
-          TEXT: ${{ steps.req.outputs.text }}
-          OUT: outputs/issue-${{ github.event.issue.number }}.wav
-        run: python generate.py
-      - name: Commit audio
-        run: |
-          git config user.name "see-ai-bot"
-          git config user.email "actions@github.com"
-          git add outputs/
-          git commit -m "voice for issue #${{ github.event.issue.number }}" || true
-          git push
-      - name: Comment result
+          pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install pocket-tts==3.3.0 tokenizers==0.23.3 huggingface_hub==2.9.0 numpy==2.6.0 safetensors==0.8.0 sentencepiece==0.2.3
+      - name: Warm session (30 minutes)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh issue comment ${{ github.event.issue.number }} --body "خلص! اسمع الصوت: https://seeauxyz.github.io/one/?issue=${{ github.event.issue.number }}"
-          gh issue close ${{ github.event.issue.number }}
+          SESSION_MINUTES: "30"
+        run: python session.py

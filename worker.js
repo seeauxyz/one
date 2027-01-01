@@ -30,7 +30,9 @@ function cors() {
   return {
     "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type, Range",
+    "Access-Control-Expose-Headers":
+      "Content-Length, Content-Range, Accept-Ranges",
   };
 }
 
@@ -74,12 +76,84 @@ function rawOutputUrl(path) {
   return `https://raw.githubusercontent.com/${REPO}/main/outputs/${path}`;
 }
 
-async function outputExists(path) {
+// وجود النتيجة بنسأل عنه GitHub API نفسه مش raw CDN: الجلسة بترفع
+// النتيجة وتقفل الطلب في ثواني، وraw ممكن يفضل شايف الملف مش موجود
+// شوية بعد الرفع، فالبحث كان بيقول «فشل» على طلب ناجح أصلًا
+// (تفريغ 855567043189628 خلص في 6 ثواني والموقع قال فشل).
+// الـAPI بيرد من المستودع مباشرة من غير تأخير كاش.
+async function outputExists(path, env) {
+  if (env && env.GITHUB_TOKEN) {
+    try {
+      const r = await fetch(
+        `https://api.github.com/repos/${REPO}/contents/outputs/${path}` +
+        `?ref=main`,
+        { headers: ghHeaders(env) });
+      if (r.ok) return true;
+      if (r.status === 404) return false;
+    } catch {}
+  }
   try {
     const r = await fetch(rawOutputUrl(path) + "?t=" + Date.now(),
       { method: "HEAD" });
     return r.ok;
   } catch { return false; }
+}
+
+// نص التفريغ من الوسيط نفسه عبر الـAPI، لنفس سبب تأخير raw فوق:
+// الموقع لو جاب النص من raw بدري ممكن يلاقي 404 على نتيجة موجودة.
+const TEXT_FILE_RE = /^asr-(\d{15}|\d+)\.txt$/;
+
+async function serveText(url, env) {
+  const id = url.searchParams.get("id") || "";
+  const file = url.searchParams.get("file") ||
+    (/^\d{15}$/.test(id) ? `asr-${id}.txt` : "");
+  if (!TEXT_FILE_RE.test(file))
+    return json({ error: "رقم الطلب لازم يكون 15 رقمًا" }, 400);
+  const r = await fetch(
+    `https://api.github.com/repos/${REPO}/contents/outputs/${file}` +
+    `?ref=main`,
+    { headers: { ...ghHeaders(env),
+                 "Accept": "application/vnd.github.raw+json" } });
+  if (!r.ok) return json({ error: "التفريغ لسه مش جاهز" }, 404);
+  return new Response(await r.text(), {
+    headers: { "Content-Type": "text/plain; charset=utf-8", ...cors() },
+  });
+}
+
+// تقديم الصوت الناتج من الوسيط نفسه بنوع audio/wav صحيح.
+// المشغّل كان بياخد الملف من raw.githubusercontent.com مباشرة،
+// وده بيقدّم الـWAV بنوع عام مش audio/wav، فمتصفح الهاتف
+// (أندرويد) كان بيرفضه ويعرض المشغّل 0:00/0:00 كأن الملف فارغ،
+// مع إن الملف نفسه سليم وفيه كلام (طلب 518153141761749: 2.08 ثانية).
+// هنا بنجيب الملف من المستودع ونرجّعه بـaudio/wav وطوله وRange،
+// فالمشغّل يعرف مدته ويشغّله ويقدّم ويرجّع فيه.
+const AUDIO_FILE_RE = /^(\d{15}|issue-\d+)\.wav$/;
+
+async function serveAudio(url, request) {
+  const id = url.searchParams.get("id") || "";
+  const file = url.searchParams.get("file") ||
+    (/^\d{15}$/.test(id) ? `${id}.wav` : "");
+  if (!AUDIO_FILE_RE.test(file))
+    return json({ error: "رقم الطلب لازم يكون 15 رقمًا" }, 400);
+  const headers = {};
+  const range = request.headers.get("Range");
+  if (range) headers["Range"] = range;
+  const r = await fetch(rawOutputUrl(file), { headers });
+  if (!r.ok && r.status !== 206)
+    return json({ error: "الصوت لسه مش جاهز" }, 404);
+  const out = {
+    "Content-Type": "audio/wav",
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "public, max-age=86400",
+    ...cors(),
+  };
+  for (const h of ["Content-Length", "Content-Range"]) {
+    const v = r.headers.get(h);
+    if (v) out[h] = v;
+  }
+  if (url.searchParams.get("download") === "1")
+    out["Content-Disposition"] = `attachment; filename="${file}"`;
+  return new Response(r.body, { status: r.status, headers: out });
 }
 
 // كل الطلبات المفتوحة (توليد + تفريغ) الأقدم أولًا، ده هو الطابور.
@@ -123,8 +197,8 @@ async function uniqueRequestId(env) {
   for (let tries = 0; tries < 5; tries++) {
     const id = newRequestId();
     if (open.some(i => (i.body || "").includes(`id: ${id}`))) continue;
-    if (await outputExists(`${id}.wav`)) continue;
-    if (await outputExists(`asr-${id}.txt`)) continue;
+    if (await outputExists(`${id}.wav`, env)) continue;
+    if (await outputExists(`asr-${id}.txt`, env)) continue;
     return id;
   }
   return newRequestId();
@@ -165,13 +239,15 @@ async function lookup(url, env) {
   const id = url.searchParams.get("id") || "";
   if (!/^\d{15}$/.test(id))
     return json({ error: "رقم الطلب لازم يكون 15 رقمًا" }, 400);
-  if (await outputExists(`${id}.wav`))
+  if (await outputExists(`${id}.wav`, env))
     return json({ id, status: "done", type: "tts",
-                  url: rawOutputUrl(`${id}.wav`) });
-  if (await outputExists(`asr-${id}.txt`))
+                  url: rawOutputUrl(`${id}.wav`),
+                  audioUrl: `${url.origin}/audio?id=${id}` });
+  if (await outputExists(`asr-${id}.txt`, env))
     return json({ id, status: "done", type: "asr",
-                  url: rawOutputUrl(`asr-${id}.txt`) });
-  if (await outputExists(`${id}.error.txt`))
+                  url: rawOutputUrl(`asr-${id}.txt`),
+                  textUrl: `${url.origin}/text?id=${id}` });
+  if (await outputExists(`${id}.error.txt`, env))
     return json({ id, status: "failed",
                   url: rawOutputUrl(`${id}.error.txt`) });
   const reqs = await openRequests(env);
@@ -189,14 +265,25 @@ async function lookup(url, env) {
   const issue = await findIssueById(env, id);
   if (issue) {
     const n = issue.number;
-    if (await outputExists(`issue-${n}.wav`))
+    if (await outputExists(`issue-${n}.wav`, env))
       return json({ id, status: "done", type: "tts", issue: n,
-                    url: rawOutputUrl(`issue-${n}.wav`) });
-    if (await outputExists(`asr-${n}.txt`))
+                    url: rawOutputUrl(`issue-${n}.wav`),
+                    audioUrl: `${url.origin}/audio?file=issue-${n}.wav` });
+    if (await outputExists(`asr-${n}.txt`, env))
       return json({ id, status: "done", type: "asr", issue: n,
-                    url: rawOutputUrl(`asr-${n}.txt`) });
-    if (issue.state === "closed")
+                    url: rawOutputUrl(`asr-${n}.txt`),
+                    textUrl: `${url.origin}/text?file=asr-${n}.txt` });
+    if (issue.state === "closed") {
+      // اتقفل من ثواني ولسه النتيجة مش باينة: ده سباق رفع/كاش مش
+      // فشل مؤكد (الفشل الحقيقي له ملف .error.txt واتفحص فوق).
+      // نقول «لسه بيتمعالج» خمس دقائق بعد القفل، وبعدها فشل.
+      const closedAt = Date.parse(issue.closed_at || issue.updated_at || "");
+      if (closedAt && Date.now() - closedAt < 5 * 60 * 1000)
+        return json({ id, status: "queued", issue: n, warm: true,
+                      queue: { type: requestType(issue), position: 1,
+                               ahead: 0, total: 1 } });
       return json({ id, status: "failed", issue: n });
+    }
     return json({ id, status: "queued", issue: n,
                   queue: queueOf(reqs, issue) });
   }
@@ -407,6 +494,8 @@ export default {
     const path = url.pathname;
     if (request.method === "GET" && path === "/status") return status(env);
     if (request.method === "GET" && path === "/lookup") return lookup(url, env);
+    if (request.method === "GET" && path === "/audio") return serveAudio(url, request);
+    if (request.method === "GET" && path === "/text") return serveText(url, env);
     if (request.method !== "POST") return json({ error: "POST only" }, 405);
     if (path === "/upload-voice") return uploadVoice(request, env);
     if (path === "/transcribe") return transcribe(request, env);

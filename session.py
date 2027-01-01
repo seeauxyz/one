@@ -332,11 +332,32 @@ def generate(model, states, voice, text):
     # حالة الصوت تتحسب مرة وتتخزن، فالطلب اللي بعده بنفس الصوت أسرع
     if ref not in states:
         states[ref] = model.get_state_for_audio_prompt(ref)
-    t0 = time.time()
-    audio = model.generate_audio(states[ref], text)
-    print(f"audio {len(audio)/model.sample_rate:.2f}s "
-          f"generation {time.time()-t0:.2f}s", flush=True)
-    return (np.clip(audio.numpy(), -1, 1) * 32767).astype(np.int16)
+    # حارس الناتج الفارغ: لو الموديل وقف فورًا وطلّع صمت أو مقطع
+    # أقصر من عُشر ثانية، نعيد المحاولة مرة، ولو فضل فارغًا نفشل
+    # بخطأ واضح بدل ما نحفظ ملفًا فارغًا ونقول للزائر «خلص».
+    for attempt in (1, 2):
+        t0 = time.time()
+        audio = model.generate_audio(states[ref], text)
+        pcm = (np.clip(audio.numpy(), -1, 1) * 32767).astype(np.int16)
+        ok, why = validate_pcm(pcm, model.sample_rate)
+        print(f"audio {len(pcm)/model.sample_rate:.2f}s "
+              f"generation {time.time()-t0:.2f}s attempt={attempt} {why}",
+              flush=True)
+        if ok:
+            return pcm
+    raise RuntimeError("الموديل طلّع صوت فارغ، جرّب تاني أو غيّر النص")
+
+
+def validate_pcm(pcm, sample_rate):
+    """الناتج صوت حقيقي؟ مدة كافية ومستوى مسموع، مش صمت."""
+    import numpy as np
+
+    if len(pcm) < sample_rate // 10:
+        return False, f"too short ({len(pcm)} samples)"
+    rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
+    if rms < 30:  # صمت عمليًا (المقياس كامل 32767)
+        return False, f"silent (rms={rms:.1f})"
+    return True, f"rms={rms:.0f}"
 
 
 def parse_asr_output(stdout):

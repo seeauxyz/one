@@ -181,32 +181,62 @@ def parse_request(body):
     return voice.group(1).strip(), text.group(1).strip()[:500]
 
 
-def split_text(text, limit=160):
-    """قطّع النص الطويل على حدود جمل/فواصل لقطع يقدر الموديل
-    يولّدها مرة واحدة من غير ما يعلّق أو يقطع الكلام."""
-    parts = re.split(r"(?<=[.!؟?،؛\n])\s+", text.strip())
-    chunks, cur = [], ""
+def normalize_text(text):
+    """ظبّط النص على مفردات الموديل (79 حرفًا: عربي وتشكيل ومسافة
+    و, و. بس). علامات الترقيم العربية (،؛؟) مش في المفردات فكانت
+    بتتحول UNK وتعمل وقفات غريبة، ومقسّم جمل المكتبة ما بيعرفش ؟
+    فالفقرة كلها كانت قطعة واحدة فوق الحد. الهمزات كمان مش موجودة."""
+    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    text = (text.replace("،", ",").replace("؛", ",").replace(":", ",")
+            .replace("؟", ".").replace("?", ".").replace("!", ".")
+            .replace("…", ".").replace("-", " ").replace("–", " "))
+    # أي حرف بره مفردات الموديل (أقواس/علامات تنصيص/أرقام) يتشال
+    # بدل ما يبقى UNK في نص الكلام
+    text = re.sub(r"[^ء-يً-ٰٟٱa-zA-Z ,.\n]", " ", text)
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def split_text(text, limit=200):
+    """قطّع النص جملة جملة (النص متطبّع أصلًا: نهايات الجمل . بس).
+
+    كل جملة تتولّد لوحدها: تجميع جمل في نداء واحد كان بيخلي
+    الموديل يقف وقفات طويلة بينها جوه النداء نفسه، والتقطيع
+    القديم عند 160 حرف كان بيقطع في نص الجملة ويلزق بسكوت.
+    الجملة الأطول من الحد تتقطع عند فاصلة ثم مسافة."""
+    parts = re.split(r"(?<=\.)\s+|\n+", text.strip())
+    chunks = []
     for part in parts:
         part = part.strip()
-        while len(part) > limit:  # جملة واحدة أطول من الحد: اقطع عند مسافة
-            cut = part.rfind(" ", 0, limit)
+        while len(part) > limit:
+            cut = part.rfind(",", 0, limit)
+            if cut < limit // 2:
+                cut = part.rfind(" ", 0, limit)
             if cut <= 0:
                 cut = limit
-            if cur:
-                chunks.append(cur)
-                cur = ""
-            chunks.append(part[:cut].strip())
-            part = part[cut:].strip()
-        if not part:
-            continue
-        if cur and len(cur) + 1 + len(part) > limit:
-            chunks.append(cur)
-            cur = part
-        else:
-            cur = f"{cur} {part}".strip()
-    if cur:
-        chunks.append(cur)
+            chunks.append(part[:cut + 1].strip().rstrip(","))
+            part = part[cut + 1:].strip()
+        if part:
+            chunks.append(part)
     return chunks or [text.strip()]
+
+
+def trim_silence(pcm, sample_rate, thr=0.01, keep=0.03):
+    """قصّ سكوت أول وآخر القطعة (الموديل بيطلّع سكوت بعد نهاية
+    الجملة)، وسيب 30ms بس عشان اللزق ما يبقاش وقفة طويلة."""
+    import numpy as np
+
+    x = pcm.astype(np.float64) / 32768.0
+    frame = max(1, int(sample_rate * 0.01))
+    n = len(x) // frame
+    if n == 0:
+        return pcm
+    energy = np.sqrt((x[:n * frame].reshape(n, frame) ** 2).mean(1))
+    idx = np.where(energy > thr)[0]
+    if len(idx) == 0:
+        return pcm
+    start = max(0, int(idx[0] * frame - keep * sample_rate))
+    end = min(len(pcm), int((idx[-1] + 1) * frame + keep * sample_rate))
+    return pcm[start:end]
 
 
 REQUEST_ID_RE = re.compile(r"\bid:\s*(\d{15})\b")
@@ -352,8 +382,8 @@ def normalize_clone_ref(ref, sample_rate):
 def generate(model, states, voice, text):
     import numpy as np
 
-    # تطبيع الهمزات: مفردات الموديل ما فيهاش أ/إ
-    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    # تطبيع على مفردات الموديل: همزات وعلامات ترقيم عربية بره المفردات
+    text = normalize_text(text)
     if voice.startswith("clone:"):
         ref = os.path.join("voices", os.path.basename(voice[6:].strip()))
         if not os.path.isfile(ref):
@@ -364,8 +394,11 @@ def generate(model, states, voice, text):
     # حالة الصوت تتحسب مرة وتتخزن، فالطلب اللي بعده بنفس الصوت أسرع
     if ref not in states:
         states[ref] = model.get_state_for_audio_prompt(ref)
-    # النص الطويل يتولّد قطعًا على حدود الجمل ويتلزق بسكوت قصير،
-    # بدل نداء واحد بـ500 حرف ممكن يعلّق أو يقطع الكلام.
+    # كل جملة تتولّد لوحدها ويتقص سكوت أطرافها ويتلزقوا بسكوت
+    # قصير. max_tokens=200 هو حد إعداد الموديل نفسه
+    # (chunk_target_tokens)، والافتراضي في المكتبة 50 بس فكان
+    # بيقطّع الجملة الواحدة لقطع صغيرة كل واحدة تبدأ من الأول
+    # وتقف في آخرها، وده اللي خلا الكلام بيقطع وبيقف كتير.
     chunks = split_text(text)
     pieces = []
     for i, chunk in enumerate(chunks):
@@ -374,8 +407,10 @@ def generate(model, states, voice, text):
         # بخطأ واضح بدل ما نحفظ ملفًا فارغًا ونقول للزائر «خلص».
         for attempt in (1, 2):
             t0 = time.time()
-            audio = model.generate_audio(states[ref], chunk)
+            audio = model.generate_audio(states[ref], chunk,
+                                         max_tokens=200)
             pcm = (np.clip(audio.numpy(), -1, 1) * 32767).astype(np.int16)
+            pcm = trim_silence(pcm, model.sample_rate)
             ok, why = validate_pcm(pcm, model.sample_rate)
             print(f"chunk {i + 1}/{len(chunks)} "
                   f"audio {len(pcm)/model.sample_rate:.2f}s "
@@ -387,7 +422,7 @@ def generate(model, states, voice, text):
         else:
             raise RuntimeError("الموديل طلّع صوت فارغ، جرّب تاني أو غيّر النص")
         if i + 1 < len(chunks):
-            pieces.append(np.zeros(int(model.sample_rate * 0.15),
+            pieces.append(np.zeros(int(model.sample_rate * 0.12),
                                    dtype=np.int16))
     return np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
 

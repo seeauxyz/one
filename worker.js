@@ -449,7 +449,9 @@ async function generate(request, env) {
   try { body = await request.json(); }
   catch { return json({ error: "طلب غير صالح" }, 400); }
 
-  const text = String(body.text || "").trim().slice(0, 500);
+  // الحد 500 حرف، والقص عند آخر مسافة عشان ما نقطعش في نص كلمة
+  let text = String(body.text || "").trim();
+  if (text.length > 500) text = text.slice(0, 500).replace(/\s+\S*$/, "");
   let voice = String(body.voice || "alba").trim();
   if (!text) return json({ error: "اكتب النص الأول" }, 400);
   if (voice.startsWith("clone:")) {

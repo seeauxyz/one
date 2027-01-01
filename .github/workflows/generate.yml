@@ -25,21 +25,36 @@ jobs:
         run: |
           pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
           pip install pocket-tts==3.3.0 tokenizers==0.23.3 huggingface_hub==2.9.0 numpy==2.6.0 safetensors==0.8.0 sentencepiece==0.2.3
-      # TinyASR: بناء المشغّل من مصدره (dkaraush/tinyasr) مع كاش،
-      # فأول جلسة بس تدفع تمن البناء واللي بعدها ييجي من الكاش.
+      # TinyASR: بناء المشغّل من مصدره (dkaraush/tinyasr) مع كاش للمشغّل
+      # الجاهز والموديلات، فأول جلسة بس تدفع تمن البناء.
+      # تحذير: ما تكاشش tinyasr-src/target لوحده أبدًا — الكاش كان بيرجع
+      # المجلد من غير المصدر، فشرط الاستنساخ يتلغي والبناء يقع بـ101
+      # والجلسة كلها تموت قبل التوليد (تشغيلات 9-12 كلها فشلت كده).
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            tinyasr-src/target
-          key: tinyasr-${{ runner.os }}-v1
+            asr_run
+            asr-models
+          key: tinyasr-${{ runner.os }}-v2
+      # فشل بناء التفريغ ما يموتش جلسة التوليد: الجلسة بتأجل طلبات
+      # التفريغ لو الأصول ناقصة، والتوليد يكمل عادي.
       - name: Build TinyASR runner + Arabic pack
+        continue-on-error: true
         run: |
           command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
-          [ -d tinyasr-src ] || git clone --depth 1 https://github.com/dkaraush/tinyasr tinyasr-src
+          if [ -x asr_run ] && [ -s asr-models/ar.tzf ] && [ -s asr-models/silero_vad.onnx ]; then
+            echo "tinyasr runner + pack from cache, skipping build"
+            exit 0
+          fi
+          if [ ! -f tinyasr-src/Cargo.toml ]; then
+            rm -rf tinyasr-src
+            git clone --depth 1 https://github.com/dkaraush/tinyasr tinyasr-src
+          fi
           (cd tinyasr-src && cargo build --release --features c-api)
-          gcc -O2 -I tinyasr-src/include asr_run.c tinyasr-src/target/release/libtinyasr.a -o asr_run -lm -lpthread -ldl
+          gcc -O2 -I tinyasr-src/include asr_run.c tinyasr-src/target/release/libtinyasr.a -o asr_run.tmp -lm -lpthread -ldl
+          mv asr_run.tmp asr_run
           mkdir -p asr-models
           python - <<'PY'
           import gzip, shutil

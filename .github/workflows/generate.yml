@@ -2,6 +2,7 @@ name: Generate Egyptian Voice
 # جلسة دافئة: الوسيط (Cloudflare Worker) يصحّيها بـworkflow_dispatch
 # أول طلب، فتفضل شغالة 30 دقيقة تولّد أي طلب يوصلها فورًا من غير
 # إعادة تحميل، وبعدين تقف. الطلب اللي بعدها يصحّي جلسة جديدة.
+# نفس الجلسة بتفرّغ صوت بـTinyASR العربي (Telegram، Apache-2.0) جنب التوليد.
 on:
   workflow_dispatch:
 permissions:
@@ -14,7 +15,7 @@ concurrency:
 jobs:
   session:
     runs-on: ubuntu-latest
-    timeout-minutes: 40   # تثبيت + تحميل موديل + 30 دقيقة جلسة + هامش
+    timeout-minutes: 45   # تثبيت وبناء + تحميل موديلات + 30 دقيقة جلسة + هامش
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,8 +25,40 @@ jobs:
         run: |
           pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
           pip install pocket-tts==3.3.0 tokenizers==0.23.3 huggingface_hub==2.9.0 numpy==2.6.0 safetensors==0.8.0 sentencepiece==0.2.3
+      # TinyASR: بناء المشغّل من مصدره (dkaraush/tinyasr) مع كاش،
+      # فأول جلسة بس تدفع تمن البناء واللي بعدها ييجي من الكاش.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tinyasr-src/target
+          key: tinyasr-${{ runner.os }}-v1
+      - name: Build TinyASR runner + Arabic pack
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          [ -d tinyasr-src ] || git clone --depth 1 https://github.com/dkaraush/tinyasr tinyasr-src
+          (cd tinyasr-src && cargo build --release --features c-api)
+          gcc -O2 -I tinyasr-src/include asr_run.c tinyasr-src/target/release/libtinyasr.a -o asr_run -lm -lpthread -ldl
+          mkdir -p asr-models
+          python - <<'PY'
+          import gzip, shutil
+          from huggingface_hub import hf_hub_download
+          for src, dst in [("models/ar.tzf.gz", "asr-models/ar.tzf"),
+                           ("models/silero_vad.onnx.gz", "asr-models/silero_vad.onnx")]:
+              p = hf_hub_download("TelegramMessenger/TinyASR", src)
+              with gzip.open(p, "rb") as f, open(dst, "wb") as out:
+                  shutil.copyfileobj(f, out)
+          print("tinyasr arabic pack ready")
+          PY
       - name: Warm session (30 minutes)
         env:
           GH_TOKEN: ${{ github.token }}
           SESSION_MINUTES: "30"
+          ASR_BIN: ./asr_run
+          ASR_MODEL: asr-models/ar.tzf
+          ASR_VAD: asr-models/silero_vad.onnx
+          ASR_LANG: ar-EG
+          # توزيع الأنوية: اللي شغال لوحده 4، ومع بعض التوليد 3 والتفريغ 1
+          TOTAL_CORES: "4"
         run: python session.py

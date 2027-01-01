@@ -5,6 +5,10 @@ const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(s => setTimeout(s, ms));
 const rawUrl = path =>
   `https://raw.githubusercontent.com/${REPO}/main/outputs/${path}`;
+// التشغيل من الوسيط بنوع audio/wav صحيح: raw بيقدّم الـWAV بنوع
+// عام، فمشغّل الهاتف كان بيعرضه 0:00/0:00 كأنه فارغ وهو سليم.
+const audioUrl = id => `${WORKER_URL}/audio?id=${id}`;
+const audioFileUrl = file => `${WORKER_URL}/audio?file=${file}`;
 
 document.querySelectorAll("#voices button").forEach(b => {
   b.onclick = () => {
@@ -39,24 +43,42 @@ async function lookup(id) {
   return r.json().catch(() => ({}));
 }
 
+// نص التفريغ من الوسيط (بيجيبه من GitHub API) قبل raw: raw ممكن
+// يتأخر في إظهار ملف لسه مرفوع، فالموقع كان بيقول فشل/يعرض 404
+// على تفريغ ناجح. لو النص لسه مش جاهز نرجع null ونكمل انتظار.
+async function fetchAsrText(info) {
+  for (const u of [info.textUrl, info.url]) {
+    if (!u) continue;
+    try {
+      const r = await fetch(u + (u.includes("?") ? "&" : "?") +
+                            "t=" + Date.now());
+      if (r.ok) return await r.text();
+    } catch (e) {}
+  }
+  return null;
+}
+
 // انتظار نتيجة طلب برقمه: بنسأل عن ملف النتيجة كل ثانيتين، وكل عشر
 // ثواني نحدّث دور الطلب في الطابور من الوسيط. الانتظار لحد نص ساعة
 // عشان الطابور لو فيه طلبات كتير قبلك.
 async function pollById(id, type, statusEl, warm, queue, stale) {
   const path = type === "asr" ? `asr-${id}.txt` : `${id}.wav`;
-  const url = rawUrl(path);
+  // التفريغ بنسأل عنه الوسيط (GitHub API) مش raw المتأخر في الكاش
+  const url = type === "asr" ? `${WORKER_URL}/text?id=${id}` : rawUrl(path);
   statusEl.textContent = (warm
     ? "الجلسة صاحية. "
     : stale
       ? "الجلسة الصاحية قديمة والجديدة في الطابور وراها، ممكن تستنى شوية. "
       : "بنصحّي الجلسة ونحمّل الموديل، حوالي دقيقة. ") + queueText(queue);
+  let failedCount = 0;
   for (let i = 0; i < 900; i++) {
     try {
-      const r = await fetch(url + "?t=" + Date.now(),
+      const r = await fetch(url + (url.includes("?") ? "&" : "?") +
+                            "t=" + Date.now(),
         type === "asr" ? {} : { method: "HEAD" });
       if (r.ok) {
         if (type === "asr") showAsrText(await r.text());
-        else showAudio(url);
+        else showAudio(audioUrl(id));
         statusEl.textContent = "خلص! رقم طلبك " + id;
         return true;
       }
@@ -67,16 +89,29 @@ async function pollById(id, type, statusEl, warm, queue, stale) {
         // النتيجة ممكن تكون اتحفظت باسم الـIssue من جلسة قديمة،
         // والبحث لقاها: اعرضها من رابطها بدل انتظار ملف برقم الطلب
         if (info.type === "asr") {
-          const r = await fetch(info.url + "?t=" + Date.now());
-          showAsrText(await r.text());
-        } else showAudio(info.url);
+          const text = await fetchAsrText(info);
+          if (text === null) {
+            statusEl.textContent = "خلص، بنجيب النص...";
+            await sleep(2000);
+            continue;
+          }
+          showAsrText(text);
+        } else showAudio(info.audioUrl || audioUrl(id));
         statusEl.textContent = "خلص! رقم طلبك " + id;
         return true;
-      } else if (info && info.status === "queued")
+      } else if (info && info.status === "queued") {
+        failedCount = 0;
         statusEl.textContent = queueText(info.queue);
-      else if (info && info.status === "failed") {
-        statusEl.textContent = "الطلب فشل، جرّب تاني.";
-        return false;
+      } else if (info && info.status === "failed") {
+        // ما نعلنش فشل من أول رد: النتيجة ممكن تكون اترفعت ولسه
+        // مش باينة للبحث (سباق كاش). تلات تأكيدات ورا بعض
+        // (حوالي 30 ثانية) وبعدها بس نقول فشل.
+        failedCount++;
+        if (failedCount >= 3) {
+          statusEl.textContent = "الطلب فشل، جرّب تاني.";
+          return false;
+        }
+        statusEl.textContent = "بنأكد النتيجة...";
       }
     }
     await sleep(2000);
@@ -87,8 +122,13 @@ async function pollById(id, type, statusEl, warm, queue, stale) {
 }
 
 function showAudio(url) {
-  $("player").src = url; $("player").hidden = false; $("player").play();
-  $("download").href = url; $("download").hidden = false;
+  const p = $("player");
+  p.preload = "auto";
+  p.src = url; p.hidden = false; p.load();
+  // التشغيل التلقائي ممكن يترفض من غير لمسة، ساعتها الزرار جاهز
+  p.play().catch(() => {});
+  $("download").href = url + (url.includes("?") ? "&" : "?") + "download=1";
+  $("download").hidden = false;
 }
 
 function showAsrText(text) {
@@ -109,7 +149,7 @@ async function pollLegacy(n, type) {
         type === "asr" ? {} : { method: "HEAD" });
       if (r.ok) {
         if (type === "asr") showAsrText(await r.text());
-        else showAudio(url);
+        else showAudio(audioFileUrl(path));
         statusEl.textContent = "خلص!";
         return;
       }
@@ -219,11 +259,16 @@ async function searchById(id) {
   }
   if (info.status === "done") {
     if (info.type === "asr") {
-      const r = await fetch(info.url + "?t=" + Date.now());
-      showAsrText(await r.text());
+      const text = await fetchAsrText(info);
+      if (text === null) {
+        $("searchStatus").textContent =
+          "التفريغ خلص ولسه بيظهر، ابحث تاني بعد ثواني.";
+        return;
+      }
+      showAsrText(text);
       $("searchStatus").textContent = "لقينا التفريغ، ظاهر تحت.";
     } else {
-      showAudio(info.url);
+      showAudio(info.audioUrl || audioUrl(id));
       $("searchStatus").textContent = "لقينا صوتك، اسمعه تحت.";
     }
     return;

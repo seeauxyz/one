@@ -31,10 +31,36 @@
 
   <button id="go" class="go">ولّد الصوت</button>
   <p id="status" class="status"></p>
+  <div id="requestBox" class="requestBox" hidden>
+    <span>رقم طلبك:</span>
+    <strong id="requestId" dir="ltr"></strong>
+    <button id="copyId" class="copy">انسخ الرقم</button>
+    <p class="warn">احفظ الرقم ده، تقدر تبحث بيه عن صوتك في أي وقت من قسم البحث تحت.</p>
+  </div>
   <audio id="player" controls hidden></audio>
   <a id="download" class="link" hidden download>نزّل الصوت</a>
 
-  <p class="limits">إزاي بيشتغل؟ أول طلب بيصحّي جلسة على معالج GitHub تحمّل الموديل (حوالي دقيقة) وتفضل صاحية نص ساعة، وأي طلب جوّه النص ساعة بيولّد على طول. بعدها الجلسة بتقف، والطلب اللي بعده بيصحّيها من تاني. المستودع عام فالنص والصوت ظاهرين.</p>
+  <hr class="sep">
+  <h2>فرّغ صوت لنص</h2>
+  <p class="sub">ارفع ملف صوت عربي وهيتفرّغ نصيًا بموديل TinyASR بتاع Telegram (مصري ar-EG).</p>
+  <input id="asrFile" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac,.webm">
+  <button id="asrGo" class="go">فرّغ الصوت</button>
+  <p id="asrStatus" class="status"></p>
+  <textarea id="asrText" rows="6" readonly hidden placeholder="التفريغ هيظهر هنا"></textarea>
+  <button id="asrCopy" class="copy" hidden>انسخ النص</button>
+  <p class="warn">تنبيه: المستودع عام، فالملف اللي هترفعه والتفريغ هيكونوا ظاهرين للناس. الحد 25 ميجا.</p>
+
+  <hr class="sep">
+  <h2>ابحث برقم طلبك</h2>
+  <p class="sub">كل طلب له رقم من 15 رقمًا. اكتبه هنا وهتلاقي صوتك أو تفريغك، ولو لسه في الطابور هتعرف دورك.</p>
+  <div class="searchRow">
+    <input id="searchId" dir="ltr" inputmode="numeric" maxlength="15"
+           placeholder="123456789012345">
+    <button id="searchGo" class="copy">ابحث</button>
+  </div>
+  <p id="searchStatus" class="status"></p>
+
+  <p class="limits">إزاي بيشتغل؟ أول طلب بيصحّي جلسة على معالج GitHub تحمّل الموديل (حوالي دقيقة) وتفضل صاحية نص ساعة، وأي طلب جوّه النص ساعة بيتنفذ على طول، توليد أو تفريغ. لو طلبات كتير جت في نفس الوقت بتدخل طابور وكل طلب يتعالج لوحده بالترتيب، وكل طلب له رقم من 15 رقمًا تبحث بيه عن نتيجتك. بعد النص ساعة الجلسة بتقف، والطلب اللي بعده بيصحّيها من تاني. المستودع عام فالنص والصوت ظاهرين.</p>
 </main>
 <script src="app.js"></script>
 </body>

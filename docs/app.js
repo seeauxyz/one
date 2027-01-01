@@ -42,12 +42,14 @@ async function lookup(id) {
 // انتظار نتيجة طلب برقمه: بنسأل عن ملف النتيجة كل ثانيتين، وكل عشر
 // ثواني نحدّث دور الطلب في الطابور من الوسيط. الانتظار لحد نص ساعة
 // عشان الطابور لو فيه طلبات كتير قبلك.
-async function pollById(id, type, statusEl, warm, queue) {
+async function pollById(id, type, statusEl, warm, queue, stale) {
   const path = type === "asr" ? `asr-${id}.txt` : `${id}.wav`;
   const url = rawUrl(path);
   statusEl.textContent = (warm
     ? "الجلسة صاحية. "
-    : "بنصحّي الجلسة ونحمّل الموديل، حوالي دقيقة. ") + queueText(queue);
+    : stale
+      ? "الجلسة الصاحية قديمة والجديدة في الطابور وراها، ممكن تستنى شوية. "
+      : "بنصحّي الجلسة ونحمّل الموديل، حوالي دقيقة. ") + queueText(queue);
   for (let i = 0; i < 900; i++) {
     try {
       const r = await fetch(url + "?t=" + Date.now(),
@@ -61,7 +63,16 @@ async function pollById(id, type, statusEl, warm, queue) {
     } catch (e) {}
     if (i > 0 && i % 5 === 0) {
       const info = await lookup(id).catch(() => null);
-      if (info && info.status === "queued")
+      if (info && info.status === "done") {
+        // النتيجة ممكن تكون اتحفظت باسم الـIssue من جلسة قديمة،
+        // والبحث لقاها: اعرضها من رابطها بدل انتظار ملف برقم الطلب
+        if (info.type === "asr") {
+          const r = await fetch(info.url + "?t=" + Date.now());
+          showAsrText(await r.text());
+        } else showAudio(info.url);
+        statusEl.textContent = "خلص! رقم طلبك " + id;
+        return true;
+      } else if (info && info.status === "queued")
         statusEl.textContent = queueText(info.queue);
       else if (info && info.status === "failed") {
         statusEl.textContent = "الطلب فشل، جرّب تاني.";
@@ -144,7 +155,7 @@ $("go").onclick = async () => {
     showRequestId(data.id);
     history.replaceState(null, "", "?id=" + data.id);
     if (!r.ok) throw new Error(data.error || "فشل الطلب");
-    await pollById(data.id, "tts", $("status"), data.warm, data.queue);
+    await pollById(data.id, "tts", $("status"), data.warm, data.queue, data.stale);
   } catch (e) {
     $("status").textContent = "حصلت مشكلة: " + e.message;
   } finally {
@@ -176,7 +187,7 @@ $("asrGo").onclick = async () => {
     showRequestId(data.id);
     history.replaceState(null, "", "?id=" + data.id);
     if (!r.ok) throw new Error(data.error || "فشل طلب التفريغ");
-    await pollById(data.id, "asr", $("asrStatus"), data.warm, data.queue);
+    await pollById(data.id, "asr", $("asrStatus"), data.warm, data.queue, data.stale);
   } catch (e) {
     $("asrStatus").textContent = "حصلت مشكلة: " + e.message;
   } finally {
@@ -219,7 +230,7 @@ async function searchById(id) {
   }
   // لسه في الطابور: نستنى هنا ونعرض النتيجة أول ما تخلص
   $("searchStatus").textContent = queueText(info.queue);
-  await pollById(id, info.queue.type, $("searchStatus"), true, info.queue);
+  await pollById(id, info.queue.type, $("searchStatus"), info.warm, info.queue, info.stale);
 }
 
 $("searchGo").onclick = () => searchById($("searchId").value);
